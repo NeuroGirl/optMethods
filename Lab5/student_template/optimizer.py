@@ -18,13 +18,16 @@ import numpy as np
 
 # ------------------------------------------------------------- параметры метода
 DEFAULTS = dict(
-    local_share=0.20,       # доля бюджета, выделяемая PL
+    local_share=0.95,       # доля бюджета, выделяемая PL
     initial_temp=1.0,       # начальная температура SA
     cooling=0.997,           # коэффициент охлаждения SA
     restart_temp=0.35,      # температура после повторного разогрева
     step_fraction=0.12,     # начальный масштаб предложения SA относительно области
-    pl_points=7,             # число точек на отрезке PL
-    pl_rounds=4,             # число сужений интервала на один поиск PL
+    pl_coarse_points=11,     # число точек на отрезке грубого PL
+    pl_coarse_rounds=6,      # число сужений грубого PL
+    pl_points=15,            # число точек на отрезке точного PL
+    pl_rounds=8,             # число сужений точного PL
+    pl_fine_share=0.20,      # доля локального бюджета для точного PL
     pl_directions=20,        # число случайных направлений для PL
 )
 
@@ -194,7 +197,7 @@ def _line_interval(B: Budget, origin, direction):
     return t_lo, t_hi
 
 
-def _pl_direction(B: Budget, rng, origin, direction, points, rounds):
+def _pl_direction(B: Budget, rng, origin, direction, points, rounds, stop=None):
     """
     Одномерный поиск по ломаной вдоль origin + t * direction.
 
@@ -202,19 +205,20 @@ def _pl_direction(B: Budget, rng, origin, direction, points, rounds):
     Вычисляется функция в этих точках, выбирается лучшая, после чего
     интервал сужается до соседства вокруг выбранной точки.
     """
+    stop = B.max_nfe if stop is None else min(stop, B.max_nfe)
     t_lo, t_hi = _line_interval(B, origin, direction)
     if t_hi - t_lo <= 1e-14:
         return
 
     for _ in range(rounds):
-        if B.left <= 0:
+        if B.nfe >= stop:
             return
 
         ts = np.linspace(t_lo, t_hi, max(3, points))
         evaluated = []
 
         for t in ts:
-            if B.left <= 0:
+            if B.nfe >= stop:
                 return
 
             candidate = B.clip(origin + t * direction)
@@ -256,58 +260,70 @@ def local_stage(
     B: Budget,
     rng,
     budget,
-    pl_points=7,
-    pl_rounds=4,
+    pl_coarse_points=11,
+    pl_coarse_rounds=6,
+    pl_points=15,
+    pl_rounds=8,
+    pl_fine_share=0.20,
     pl_directions=20,
     **_,
 ):
     """
-    Локальный этап: метод ломаных (PL) вдоль случайных направлений.
+    Локальный этап: грубый PL, затем точный PL вдоль случайных направлений.
 
-    Каждое направление проходит через текущую лучшую точку. После
-    одномерного уточнения выбирается новое случайное направление.
+    Грубый этап быстро проверяет больше направлений, а точный этап
+    использует меньшую часть бюджета для более мелкой сетки.
     """
-    B.stage("PL: метод ломаных")
-
     stop = min(B.max_nfe, B.nfe + int(budget))
     if stop <= B.nfe or B.best_x is None:
         return
 
+    fine_share = float(np.clip(pl_fine_share, 0.0, 1.0))
+    coarse_stop = B.nfe + int((stop - B.nfe) * (1.0 - fine_share))
+    stages = (
+        ("PL: грубое уточнение", coarse_stop, pl_coarse_points, pl_coarse_rounds),
+        ("PL: точное уточнение", stop, pl_points, pl_rounds),
+    )
+
     directions_done = 0
 
-    while B.nfe < stop:
-        origin = B.best_x.copy()
+    for name, stage_stop, points, rounds in stages:
+        B.stage(name)
 
-        direction = rng.normal(size=2)
-        norm = np.linalg.norm(direction)
-        if norm <= 1e-14:
-            direction = np.array([1.0, 0.0])
-        else:
-            direction /= norm
+        while B.nfe < stage_stop:
+            origin = B.best_x.copy()
 
-        remaining_before = stop - B.nfe
-        _pl_direction(
-            B=B,
-            rng=rng,
-            origin=origin,
-            direction=direction,
-            points=pl_points,
-            rounds=pl_rounds,
-        )
+            direction = rng.normal(size=2)
+            norm = np.linalg.norm(direction)
+            if norm <= 1e-14:
+                direction = np.array([1.0, 0.0])
+            else:
+                direction /= norm
 
-        directions_done += 1
-        B.snap(
-            f"PL: направление {directions_done}",
-            [origin, B.best_x],
-        )
+            remaining_before = stage_stop - B.nfe
+            _pl_direction(
+                B=B,
+                rng=rng,
+                origin=origin,
+                direction=direction,
+                points=points,
+                rounds=rounds,
+                stop=stage_stop,
+            )
 
-        # Не тратим бюджет впустую, если уточнение уже не выполнило
-        # ни одного вычисления.
-        if stop - B.nfe == remaining_before:
-            break
+            directions_done += 1
+            B.snap(
+                f"{name}: направление {directions_done}",
+                [origin, B.best_x],
+            )
 
-        if directions_done >= pl_directions:
-            directions_done = 0
+            # Не тратим бюджет впустую, если уточнение уже не выполнило
+            # ни одного вычисления.
+            if stage_stop - B.nfe == remaining_before:
+                break
+
+            if directions_done >= pl_directions:
+                directions_done = 0
 
 
 # ------------------------------------------------------------- точка входа
